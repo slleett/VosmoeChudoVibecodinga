@@ -1,7 +1,7 @@
 import asyncio, json, os, re, sqlite3, datetime as dt
 from zoneinfo import ZoneInfo
 
-import anthropic
+import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse
@@ -13,10 +13,12 @@ API_HASH = os.environ["TG_API_HASH"]
 SESSION = os.environ["TG_SESSION"]
 CHAT = os.environ["TG_CHAT"]  # название группы или числовой id
 ACCESS_KEY = os.getenv("ACCESS_KEY", "")
-MODEL = os.getenv("MODEL", "claude-haiku-5-5")
+GEMINI_KEY = os.getenv("GEMINI_API_KEY") or os.environ["ANTHROPIC_API_KEY"]  # подойдёт любое из двух имён
+MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash-lite")
+AI_INTERVAL = float(os.getenv("AI_INTERVAL", "5"))  # пауза между запросами, сек (бесплатный лимит)
 TZ = ZoneInfo(os.getenv("TZ_NAME", "Europe/Kyiv"))
 DB_PATH = os.getenv("DB_PATH", "app.db")
-BACKFILL = int(os.getenv("BACKFILL", "60"))
+BACKFILL = int(os.getenv("BACKFILL", "30"))
 
 DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 DAY_RU = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
@@ -30,7 +32,8 @@ db.execute("CREATE TABLE IF NOT EXISTS items(msg_id INTEGER PRIMARY KEY, kind TE
 db.execute("CREATE TABLE IF NOT EXISTS seen(msg_id INTEGER PRIMARY KEY)")
 db.commit()
 
-ai = anthropic.AsyncAnthropic()  # ключ берётся из ANTHROPIC_API_KEY
+http = httpx.AsyncClient(timeout=60)
+ai_lock = asyncio.Lock()
 client = TelegramClient(StringSession(SESSION), API_ID, API_HASH)
 app = FastAPI()
 
@@ -49,9 +52,24 @@ If the message is not about lessons (chat, greetings, memes): {"relevant": false
 async def classify(text, when):
     now = when.astimezone(TZ)
     user = f"Today: {now:%Y-%m-%d} ({now:%A}). Subjects: {', '.join(SUBJECTS)}.\nMessage:\n{text}"
-    r = await ai.messages.create(model=MODEL, max_tokens=300, system=SYSTEM,
-                                 messages=[{"role": "user", "content": user}])
-    raw = r.content[0].text
+    body = {
+        "systemInstruction": {"parts": [{"text": SYSTEM}]},
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": {"responseMimeType": "application/json", "temperature": 0},
+    }
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
+    async with ai_lock:  # по одному запросу, чтобы не упереться в лимит
+        for attempt in range(4):
+            r = await http.post(url, json=body, headers={"x-goog-api-key": GEMINI_KEY})
+            if r.status_code == 429:
+                await asyncio.sleep(20 * (attempt + 1))
+                continue
+            r.raise_for_status()
+            break
+        else:
+            raise RuntimeError("Gemini: слишком много запросов (429)")
+        await asyncio.sleep(AI_INTERVAL)
+    raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
     return json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
 
 
@@ -234,9 +252,12 @@ async def main():
     client.add_event_handler(on_msg, events.MessageEdited(chats=chat))
     client.add_event_handler(on_del, events.MessageDeleted())
 
-    async for m in client.iter_messages(chat, limit=BACKFILL):
-        if not db.execute("SELECT 1 FROM seen WHERE msg_id=?", (m.id,)).fetchone():
-            await handle(m)
+    async def backfill():
+        async for m in client.iter_messages(chat, limit=BACKFILL):
+            if not db.execute("SELECT 1 FROM seen WHERE msg_id=?", (m.id,)).fetchone():
+                await handle(m)
+
+    asyncio.create_task(backfill())  # в фоне, чтобы страница открывалась сразу
 
     server = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")), log_level="warning"))
     await asyncio.gather(server.serve(), client.run_until_disconnected())
