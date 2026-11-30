@@ -1,4 +1,4 @@
 telethon
-anthropic
+httpx
 fastapi
 uvicorn
